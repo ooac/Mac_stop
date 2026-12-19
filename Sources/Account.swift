@@ -10,7 +10,7 @@ private let requiredBackupKeys = ["emptyList", "notification", "pane"]
 
 private var guiSessionDomain: String { "gui/\(getuid())" }
 
-private func runLaunchctl(_ arguments: String...) throws -> String {
+func runLaunchctl(_ arguments: String..., missingServiceIsEmpty: Bool = false) throws -> String {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
     process.arguments = arguments
@@ -21,6 +21,7 @@ private func runLaunchctl(_ arguments: String...) throws -> String {
     let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     let output = String(decoding: outputData, as: UTF8.self)
+    if missingServiceIsEmpty && process.terminationStatus == 113 { return "" }
     guard process.terminationStatus == 0 else {
         throw PreferenceError("launchctl \(arguments) 返回 \(process.terminationStatus)，输出：\(output)")
     }

@@ -15,121 +15,6 @@ struct UpdateSwitch: App {
     }
 }
 
-struct ControlSnapshot: Equatable, Sendable {
-    let preferences: UpdatePreferences
-    let account: AccountSettings
-
-    var hasBackup: Bool { preferences.hasBackup || account.hasBackup }
-    var isFullyDisabled: Bool { preferences.isBlocked && account.blocked }
-
-    var systemDisabledCount: Int {
-        blockedSettings.reduce(0) { count, entry in
-            count + (preferences.current[entry.key] == entry.value ? 1 : 0)
-        }
-    }
-
-    var accountDisabledCount: Int {
-        (account.paneDisabled ? 1 : 0) + (account.notificationDisabled ? 1 : 0)
-    }
-
-    var disabledItemCount: Int { systemDisabledCount + accountDisabledCount }
-
-    var systemItems: [ProtectionItem] {
-        let system = preferences.current
-        return [
-            ProtectionItem(
-                id: "AutomaticDownload",
-                icon: "download",
-                title: "自动下载",
-                statusText: booleanText(system["AutomaticDownload"]),
-                isDisabled: system["AutomaticDownload"] == .off,
-                detailHint: "/Library/Preferences/\(softwareUpdateDomain).plist · AutomaticDownload"
-            ),
-            ProtectionItem(
-                id: "AutomaticallyInstallMacOSUpdates",
-                icon: "install",
-                title: "自动安装 macOS",
-                statusText: booleanText(system["AutomaticallyInstallMacOSUpdates"]),
-                isDisabled: system["AutomaticallyInstallMacOSUpdates"] == .off,
-                detailHint: "/Library/Preferences/\(softwareUpdateDomain).plist · AutomaticallyInstallMacOSUpdates"
-            ),
-            ProtectionItem(
-                id: "DisableSoftwareUpdateBadging",
-                icon: "badge",
-                title: "系统设置红点",
-                statusText: toggledText(system["DisableSoftwareUpdateBadging"], onLabel: "已隐藏", offLabel: "允许显示"),
-                isDisabled: system["DisableSoftwareUpdateBadging"] == .on,
-                detailHint: "/Library/Preferences/\(softwareUpdateDomain).plist · DisableSoftwareUpdateBadging"
-            ),
-            ProtectionItem(
-                id: "DisableSoftwareUpdateNotifications",
-                icon: "bell",
-                title: "更新通知偏好",
-                statusText: toggledText(system["DisableSoftwareUpdateNotifications"], onLabel: "已静默", offLabel: "允许通知"),
-                isDisabled: system["DisableSoftwareUpdateNotifications"] == .on,
-                detailHint: "/Library/Preferences/\(softwareUpdateDomain).plist · DisableSoftwareUpdateNotifications"
-            )
-        ]
-    }
-
-    var accountItems: [ProtectionItem] {
-        [
-            ProtectionItem(
-                id: "DisabledSystemSettings",
-                icon: "settings-lock",
-                title: "软件更新入口",
-                statusText: account.paneDisabled ? "已禁用" : "可用",
-                isDisabled: account.paneDisabled,
-                detailHint: "com.apple.systempreferences · DisabledSystemSettings (\(softwareUpdatePaneIdentifier))"
-            ),
-            ProtectionItem(
-                id: "SoftwareUpdateNotificationManager",
-                icon: "process",
-                title: "更新通知服务",
-                statusText: account.notificationDisabled ? "已停用" : "系统默认",
-                isDisabled: account.notificationDisabled,
-                detailHint: "launchctl gui/<uid>/\(notificationAgentLabel)"
-            )
-        ]
-    }
-
-    private func booleanText(_ value: Setting?) -> String {
-        switch value {
-        case .on: return "已开启"
-        case .off: return "已关闭"
-        default: return "系统默认"
-        }
-    }
-
-    private func toggledText(_ value: Setting?, onLabel: String, offLabel: String) -> String {
-        switch value {
-        case .on: return onLabel
-        case .off: return offLabel
-        default: return "系统默认"
-        }
-    }
-}
-
-struct ProtectionItem: Identifiable, Equatable {
-    let id: String
-    let icon: String
-    let title: String
-    let statusText: String
-    let isDisabled: Bool
-    let detailHint: String
-}
-
-/// 物理总闸位置与系统更新状态严格同向：
-/// - `updatesOff`（左档 · 暗槽 · ○）= 系统更新已关闭
-/// - `updatesOn`（右档 · 蓝宝石亮槽 · │）= 系统更新已开启
-/// - `partial`（居中 · 琥珀提示槽）= 部分设置未同步
-enum UpdateSwitchState: Equatable {
-    case updatesOff
-    case updatesOn
-    case partial
-    case unavailable
-}
-
 enum ApplyingOperation: Equatable {
     case disablingUpdates
     case restoringUpdates
@@ -178,17 +63,12 @@ struct SwitchConsoleView: View {
 
     private var isBusy: Bool { applyingOperation != nil }
 
-    private var switchState: UpdateSwitchState {
-        guard let snapshot else { return .unavailable }
-        if snapshot.isFullyDisabled { return .updatesOff }
-        if snapshot.hasBackup || snapshot.disabledItemCount > 0 { return .partial }
-        return .updatesOn
-    }
+    private var switchState: UpdateSwitchState { snapshot?.switchState ?? .unavailable }
 
     private var canToggleMainSwitch: Bool {
         guard phase == .idle else { return false }
         guard let snapshot else { return true }
-        if snapshot.isFullyDisabled && !snapshot.hasBackup { return false }
+        if snapshot.restrictionsSet && !snapshot.hasBackup { return false }
         return true
     }
 
@@ -205,7 +85,7 @@ struct SwitchConsoleView: View {
         isDark ? Color(red: 0.42, green: 0.45, blue: 0.51) : Color(red: 0.54, green: 0.57, blue: 0.63)
     }
 
-    /// 系统更新处于「已开启」时的蓝宝石通电色
+    /// 未限制更新时的蓝色
     private var activeBlue: Color {
         isDark ? Color(red: 0.34, green: 0.72, blue: 1.0) : Color(red: 0.10, green: 0.44, blue: 0.88)
     }
@@ -235,11 +115,11 @@ struct SwitchConsoleView: View {
 
     private var headingText: String {
         if let applyingOperation {
-            return applyingOperation == .disablingUpdates ? "正在关闭自动更新" : "正在恢复原有设置"
+            return applyingOperation == .disablingUpdates ? "正在限制系统更新" : "正在恢复原有设置"
         }
         switch switchState {
-        case .updatesOff: return "自动更新已关闭"
-        case .updatesOn: return "自动更新已开启"
+        case .updatesOff: return snapshot?.restrictedTitle ?? "无法读取偏好"
+        case .updatesOn: return snapshot?.unrestrictedTitle ?? "无法读取偏好"
         case .partial: return "部分设置未同步"
         case .unavailable: return "无法读取偏好"
         }
@@ -251,9 +131,9 @@ struct SwitchConsoleView: View {
         guard let snapshot else { return "点击开关重新读取设置" }
         switch switchState {
         case .updatesOff:
-            return snapshot.hasBackup ? "拨动开关可恢复原设置" : "非本工具创建，暂无原始备份"
+            return snapshot.restrictedSubtitle
         case .updatesOn:
-            return "拨动开关关闭更新与提醒"
+            return snapshot.unrestrictedSubtitle
         case .partial:
             return "可一键补全或恢复原设置"
         case .unavailable:
@@ -262,6 +142,7 @@ struct SwitchConsoleView: View {
     }
 
     private var subtitleColor: Color {
+        if snapshot?.servicePending == true && !isBusy { return cautionAmber }
         if let feedback, !isBusy {
             return feedback.isWarning ? cautionAmber : safeEmerald
         }
@@ -269,7 +150,7 @@ struct SwitchConsoleView: View {
     }
 
     private var safeAreaContentHeight: CGFloat {
-        let base: CGFloat = 490
+        let base: CGFloat = 557
         let extraForPartial: CGFloat = (switchState == .partial && snapshot?.hasBackup == true) ? 34 : 0
         return base + extraForPartial
     }
@@ -376,7 +257,7 @@ struct SwitchConsoleView: View {
         .frame(height: 24)
     }
 
-    // MARK: - 核心实体精密开关操作台（左=已关闭 / 右=已开启，四维语义严格一致）
+    // MARK: - 更新开关
 
     private var masterSwitchDeck: some View {
         VStack(spacing: 0) {
@@ -396,7 +277,7 @@ struct SwitchConsoleView: View {
                     isDark: isDark,
                     reduceMotion: reduceMotion
                 ) {
-                    handleMasterSwitchTap()
+                    toggleRestrictions()
                 }
 
                 panelSideIndicator(
@@ -429,7 +310,7 @@ struct SwitchConsoleView: View {
                     }
                     .buttonStyle(CompactActionButtonStyle(prominent: false, isDark: isDark))
 
-                    Button("全部关闭") {
+                    Button("补全限制") {
                         applyChange(restoring: false)
                     }
                     .buttonStyle(CompactActionButtonStyle(prominent: true, isDark: isDark))
@@ -470,13 +351,13 @@ struct SwitchConsoleView: View {
         .frame(width: 44, alignment: alignment == .trailing ? .trailing : .leading)
     }
 
-    private func handleMasterSwitchTap() {
+    private func toggleRestrictions() {
         guard phase == .idle else { return }
         guard let snapshot else {
             reloadSnapshot(clearFeedbackOnUnchanged: true)
             return
         }
-        if snapshot.isFullyDisabled {
+        if snapshot.restrictionsSet {
             guard snapshot.hasBackup else { return }
             applyChange(restoring: true)
         } else {
@@ -490,9 +371,9 @@ struct SwitchConsoleView: View {
         VStack(spacing: 10) {
             if let snapshot {
                 specificationGroup(
-                    title: "系统偏好",
-                    badge: "\(snapshot.systemDisabledCount)/4",
-                    isAllClosed: snapshot.systemDisabledCount == 4,
+                    title: "系统设置",
+                    badge: "\(snapshot.systemDisabledCount)/\(snapshot.systemItems.count)",
+                    isAllClosed: snapshot.systemDisabledCount == snapshot.systemItems.count,
                     items: snapshot.systemItems
                 )
 
@@ -534,10 +415,12 @@ struct SwitchConsoleView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(tertiaryInk)
                 Spacer()
-                Text(badge)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(isAllClosed ? safeEmerald.opacity(0.92) : tertiaryInk)
+                if snapshot?.hasBackup == true {
+                    Text(badge)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(isAllClosed ? safeEmerald.opacity(0.92) : tertiaryInk)
+                }
             }
             .padding(.horizontal, 6)
 
@@ -545,7 +428,7 @@ struct SwitchConsoleView: View {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     SpecificationRow(
                         item: item,
-                        isPartialState: switchState == .partial,
+                        isPartialState: switchState == .partial || (item.id == updateServiceLabel && snapshot?.servicePending == true),
                         primaryInk: primaryInk,
                         secondaryInk: secondaryInk,
                         closedAccent: safeEmerald,
@@ -587,7 +470,7 @@ struct SwitchConsoleView: View {
                 Circle()
                     .fill(snapshot?.hasBackup == true ? safeEmerald : tertiaryInk.opacity(0.45))
                     .frame(width: 5.5, height: 5.5)
-                Text(snapshot?.hasBackup == true ? "原始快照已保存" : "未创建快照")
+                Text(snapshot?.hasBackup == true ? "原始快照已保存" : "未应用工具限制")
                     .font(.system(size: 11))
                     .foregroundStyle(tertiaryInk)
             }
@@ -621,10 +504,11 @@ struct SwitchConsoleView: View {
                 .foregroundStyle(primaryInk)
 
             VStack(alignment: .leading, spacing: 6) {
-                scopeNote("仅管理 macOS 更新偏好及当前账户的更新入口与通知服务，退出后不驻留、不自启。")
-                scopeNote("不读写 Shadowrocket 配置，不修改代理、DNS、VPN 或 hosts。")
-                scopeNote("已运行的通知服务可能持续至下次登录；终端与直接链接仍可手动检查更新。")
-                scopeNote("原始快照分别保存在 /Library/Preferences 与 ~/Library/Preferences，恢复后自动清除。")
+                scopeNote("限制自动更新、入口和提醒，停用主更新服务。服务仍加载时，请重启 Mac 后在此复查。")
+                scopeNote("只在 hosts 中追加更新域名。代理下载、离线安装和恢复模式仍可能可用。")
+                scopeNote("可能影响安全补丁和命令行工具。恢复时移除本工具的规则，还原原有偏好。")
+                scopeNote("不读写小火箭配置，不修改代理、VPN 或 DNS 服务器。不驻留、不自启、无定时任务。")
+                scopeNote("若服务仍处于加载状态，终端可能继续更新。已安排的安装不会被取消。离开软件更新页后红点才可能刷新。")
             }
         }
         .padding(14)
@@ -699,11 +583,7 @@ struct SwitchConsoleView: View {
                     try executePrivilegedCommands(shellCommands)
 
                     let verifiedPreferences = try UpdatePreferences()
-                    let expected = before.preferences.expectedStateAfterChange(restoring: restoring)
-                    guard verifiedPreferences.current == expected.current,
-                          verifiedPreferences.original == expected.original else {
-                        throw PreferenceError("系统偏好写入后复查未通过，当前值为 \(verifiedPreferences.current)。")
-                    }
+                    try before.preferences.verifyChange(verifiedPreferences, restoring: restoring)
                 }
 
                 try before.account.apply(restoring: restoring)
@@ -725,27 +605,28 @@ struct SwitchConsoleView: View {
                 await MainActor.run {
                     snapshot = finalSnapshot
                     phase = .idle
-                    feedback = nil
+                    feedback = restoring && !finalSnapshot.servicePending ? FeedbackNote(text: "已还原原有设置", isWarning: false) : nil
                 }
             } catch is CancellationError {
-                let refreshed = try? ControlSnapshot(
-                    preferences: UpdatePreferences(),
-                    account: AccountSettings()
-                )
                 await MainActor.run {
-                    if let refreshed { snapshot = refreshed }
                     phase = .idle
                     feedback = FeedbackNote(text: "已取消授权，设置未变更", isWarning: true)
                 }
             } catch {
-                let refreshed = try? ControlSnapshot(
-                    preferences: UpdatePreferences(),
-                    account: AccountSettings()
-                )
-                await MainActor.run {
-                    snapshot = refreshed
-                    phase = .idle
-                    errorAlert = error.localizedDescription
+                let failure = error.localizedDescription
+                do {
+                    let refreshed = try ControlSnapshot(preferences: UpdatePreferences(), account: AccountSettings())
+                    await MainActor.run {
+                        snapshot = refreshed
+                        phase = .idle
+                        errorAlert = failure
+                    }
+                } catch {
+                    await MainActor.run {
+                        snapshot = nil
+                        phase = .idle
+                        errorAlert = "\(failure)\n复查失败，\(error.localizedDescription)"
+                    }
                 }
             }
         }
@@ -772,7 +653,7 @@ private struct HardwareMasterSwitch: View {
     private let trackHeight: CGFloat = 62
     private let knobSize: CGFloat = 50
 
-    /// 推钮物理位置：左 = 更新已关闭（OFF），右 = 更新已开启（ON），中 = 部分未同步
+    /// 左侧表示限制已生效，右侧表示使用原有设置，中间表示仍有未同步的限制。
     private var knobOffsetX: CGFloat {
         switch state {
         case .updatesOff, .unavailable:
@@ -786,9 +667,9 @@ private struct HardwareMasterSwitch: View {
 
     private var accessibilityLabelText: String {
         switch state {
-        case .updatesOff: return "恢复开启系统更新"
-        case .updatesOn: return "关闭系统更新"
-        case .partial: return "全部关闭系统更新"
+        case .updatesOff: return "恢复原设置，保留原有的自动更新偏好"
+        case .updatesOn: return "限制系统更新和提醒"
+        case .partial: return "补全系统更新限制"
         case .unavailable: return "重新读取设置"
         }
     }
@@ -925,7 +806,7 @@ private struct HardwareMasterSwitch: View {
             }
         }
         .accessibilityLabel(accessibilityLabelText)
-        .help(isEnabled ? accessibilityLabelText : "当前限制非本工具创建，暂无可恢复的原始备份")
+        .help(isLockedExternal ? "当前限制非本工具创建，暂无可恢复的原始备份" : accessibilityLabelText)
     }
 
     private func startSpinner() {
@@ -939,7 +820,7 @@ private struct HardwareMasterSwitch: View {
     private var trackFill: some View {
         switch state {
         case .updatesOn:
-            // 系统更新开启（ON）：通透蓝宝石发光玻璃槽
+            // 未限制更新
             ZStack {
                 LinearGradient(
                     colors: [
