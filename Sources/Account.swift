@@ -6,7 +6,6 @@ let softwareUpdatePaneIdentifier = "com.apple.Software-Update-Settings.extension
 let notificationAgentLabel = "com.apple.SoftwareUpdateNotificationManager"
 private let userBackupDomain = "local.xianyu.UpdateSwitch.account"
 private let userBackupKey = "Original"
-private let requiredBackupKeys = ["emptyList", "notification", "pane"]
 
 private var guiSessionDomain: String { "gui/\(getuid())" }
 
@@ -65,17 +64,26 @@ func resolvedDisabledPanes(current: [String]?, disableUpdatePane: Bool, original
 
 struct AccountSettings: Equatable, Sendable {
     let panes: [String]?
-    let notificationDisabled: Bool
+    let notification: UpdateService
     let original: [String: Bool]?
 
     var paneDisabled: Bool { panes?.contains(softwareUpdatePaneIdentifier) == true }
-    var blocked: Bool { paneDisabled && notificationDisabled }
     var hasBackup: Bool { original != nil }
 
-    init(panes: [String]?, notificationDisabled: Bool, original: [String: Bool]?) {
+    init(panes: [String]?, notification: UpdateService, original: [String: Bool]?) {
         self.panes = panes
-        self.notificationDisabled = notificationDisabled
+        self.notification = notification
         self.original = original
+    }
+
+    static func parseBackup(_ rawBackup: Any?) throws -> [String: Bool]? {
+        guard let rawBackup else { return nil }
+        guard let snapshot = rawBackup as? [String: Bool],
+              snapshot.keys.sorted() == ["emptyList", "pane"] ||
+              snapshot.keys.sorted() == ["emptyList", "notification", "pane"] else {
+            throw PreferenceError("账户备份格式无效，实际读到 \(rawBackup)。")
+        }
+        return snapshot
     }
 
     init() throws {
@@ -85,14 +93,8 @@ struct AccountSettings: Equatable, Sendable {
         }
         panes = rawPanes as? [String]
 
-        let overrides = try runLaunchctl("print-disabled", guiSessionDomain)
-        notificationDisabled = isLaunchAgentDisabled(overrides)
-
-        let rawBackup = readUserPreference(userBackupDomain, userBackupKey)
-        original = rawBackup as? [String: Bool]
-        if let rawBackup, original?.keys.sorted() != requiredBackupKeys {
-            throw PreferenceError("账户备份格式无效，实际读到 \(rawBackup)。")
-        }
+        notification = try UpdateService.read(domain: guiSessionDomain, label: notificationAgentLabel)
+        original = try Self.parseBackup(readUserPreference(userBackupDomain, userBackupKey))
     }
 
     func apply(restoring: Bool) throws {
@@ -100,7 +102,6 @@ struct AccountSettings: Equatable, Sendable {
 
         let snapshot = original ?? [
             "pane": paneDisabled,
-            "notification": notificationDisabled,
             "emptyList": panes == []
         ]
         if original == nil {
@@ -108,7 +109,7 @@ struct AccountSettings: Equatable, Sendable {
         }
 
         let targetPaneDisabled = !restoring || snapshot["pane"] == true
-        let targetNotificationDisabled = !restoring || snapshot["notification"] == true
+        let legacyNotification = restoring ? snapshot["notification"] : nil
 
         if paneDisabled != targetPaneDisabled {
             let nextPanes = resolvedDisabledPanes(
@@ -119,16 +120,16 @@ struct AccountSettings: Equatable, Sendable {
             try writeUserPreference(systemPreferencesDomain, disabledSettingsKey, nextPanes)
         }
 
-        if notificationDisabled != targetNotificationDisabled {
-            let action = targetNotificationDisabled ? "disable" : "enable"
+        if let legacyNotification, notification.disabled != legacyNotification {
+            let action = legacyNotification ? "disable" : "enable"
             _ = try runLaunchctl(action, "\(guiSessionDomain)/\(notificationAgentLabel)")
         }
 
         let verified = try AccountSettings()
         guard verified.paneDisabled == targetPaneDisabled,
-              verified.notificationDisabled == targetNotificationDisabled else {
+              legacyNotification == nil || verified.notification.disabled == legacyNotification else {
             throw PreferenceError(
-                "账户设置复查未通过。入口禁用值为 \(verified.paneDisabled)，通知启动项禁用值为 \(verified.notificationDisabled)。"
+                "账户设置复查未通过。入口禁用值为 \(verified.paneDisabled)，通知启动项禁用值为 \(verified.notification.disabled)。"
             )
         }
 

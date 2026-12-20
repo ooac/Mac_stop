@@ -37,7 +37,7 @@ func readTestPreferences() throws -> UpdatePreferences {
     try UpdatePreferences(
         directory: directory.path,
         service: UpdateService(disabled: FileManager.default.fileExists(atPath: disabledFlag.path),
-                               loaded: FileManager.default.fileExists(atPath: loadedFlag.path)),
+                               state: FileManager.default.fileExists(atPath: loadedFlag.path) ? "running" : nil),
         hosts: UpdateHosts(path: hosts.path)
     )
 }
@@ -52,6 +52,10 @@ func execute(_ prefs: UpdatePreferences, restoring: Bool) throws -> UpdatePrefer
     precondition(prefs.directory == directory.path && prefs.hosts.path == hosts.path)
     let commands = try prefs.commands(restoring: restoring)
         .replacingOccurrences(of: "/bin/launchctl", with: shellQuote(launchctl.path))
+    if !restoring || prefs.originalServiceDisabled == nil {
+        precondition(!commands.contains(launchctl.path), "新限制不应修改启动项")
+        precondition(!commands.contains("launchctl"), "新限制不应修改启动项")
+    }
     for forbidden in ["scutil", "/etc/hosts", "Shadowrocket", "sqlite", "Proxy", "networksetup",
                       "/bin/launchctl", "bootout", "crontab", "com.apple.mobile.softwareupdated"] {
         precondition(!commands.contains(forbidden), "不应修改网络配置：\(forbidden)")
@@ -78,10 +82,11 @@ func execute(_ prefs: UpdatePreferences, restoring: Bool) throws -> UpdatePrefer
 
 // MARK: - 1. 系统级偏好全链路集成测试
 
-let unrestrictedAccount = AccountSettings(panes: nil, notificationDisabled: false, original: nil)
+let runningService = UpdateService(disabled: false, state: "running")
+let unrestrictedAccount = AccountSettings(panes: nil, notification: runningService, original: nil)
 let limitedAccount = AccountSettings(
-    panes: [softwareUpdatePaneIdentifier], notificationDisabled: true,
-    original: ["pane": false, "emptyList": false, "notification": false]
+    panes: [softwareUpdatePaneIdentifier], notification: runningService,
+    original: try AccountSettings.parseBackup(["pane": false, "emptyList": false])
 )
 
 for values in originals {
@@ -103,9 +108,10 @@ for values in originals {
 
     let blockedHosts = try String(contentsOf: hosts, encoding: .utf8)
     precondition(blockedHosts == baseHosts + UpdateHosts.entries.joined(separator: "\n") + "\n")
-    let waiting = ControlSnapshot(preferences: blocked, account: limitedAccount)
-    precondition(waiting.servicePending && waiting.restrictedTitle == "更新服务尚未停用")
-    precondition(waiting.systemDisabledCount == 5)
+    let limited = ControlSnapshot(preferences: blocked, account: limitedAccount)
+    precondition(limited.controlledItems.count == 6 && limited.controlledItems.allSatisfy(\.isDisabled))
+    precondition(limited.serviceItems.map(\.statusText) == ["运行中", "运行中"])
+    precondition(blocked.service == start.service && blocked.originalServiceDisabled == nil)
 
     let repeated = try execute(blocked, restoring: false)
     precondition(blocked == repeated)
@@ -126,11 +132,7 @@ for values in originals {
     let repairedHosts = try String(contentsOf: hosts, encoding: .utf8)
     try (repairedHosts + externalHostsEdit).write(to: hosts, atomically: true, encoding: .utf8)
 
-    try FileManager.default.removeItem(at: loadedFlag)
     let beforeRestore = try readTestPreferences()
-    let afterReboot = ControlSnapshot(preferences: beforeRestore, account: limitedAccount)
-    precondition(!afterReboot.servicePending && afterReboot.systemDisabledCount == 6)
-    precondition(afterReboot.restrictedTitle == "系统更新服务已停用")
     let restored = try execute(beforeRestore, restoring: true)
     let expectedRestored = beforeRestore.expectedStateAfterChange(restoring: true)
     precondition(restored.current == expectedRestored.current && restored.original == expectedRestored.original)
@@ -140,9 +142,9 @@ for values in originals {
     precondition(reopened.switchState == .updatesOn)
     precondition(reopened.unrestrictedTitle == "手动更新已开启")
     if values["AutomaticDownload"] == false && values["AutomaticallyInstallMacOSUpdates"] == false {
-        precondition(reopened.systemDisabledCount == 2 && reopened.accountDisabledCount == 0)
+        precondition(reopened.controlledItems.filter(\.isDisabled).count == 2)
         precondition(reopened.unrestrictedSubtitle == "自动下载与自动安装仍保持关闭")
-        print("已通过手动更新恢复测试，系统设置 2/6、当前账户 0/2、无快照")
+        print("已通过手动更新恢复测试，自动下载和安装保持关闭，无快照")
     }
 
     let remainingHosts = try String(contentsOf: hosts, encoding: .utf8)
@@ -153,6 +155,41 @@ for values in originals {
     precondition(endValues as? [String: Bool] == values)
 }
 
+// 6.4 关机前提交过停用请求，开机后两个标记都消失且服务重新运行。
+let legacyAccount = AccountSettings(
+    panes: [softwareUpdatePaneIdentifier], notification: runningService,
+    original: try AccountSettings.parseBackup(["pane": false, "emptyList": false, "notification": false])
+)
+let oldSnapshot = [
+    "AutomaticallyInstallMacOSUpdates": "off", "AutomaticDownload": "off",
+    "DisableSoftwareUpdateBadging": "absent", "DisableSoftwareUpdateNotifications": "absent",
+    "UpdateService": "enabled"
+]
+func writeLegacySnapshot() throws {
+    try PropertyListSerialization.data(fromPropertyList: ["Original": oldSnapshot], format: .binary, options: 0)
+        .write(to: backup)
+    try PropertyListSerialization.data(fromPropertyList: blockedSettings.mapValues { $0 == .on },
+                                       format: .binary, options: 0).write(to: system)
+    try (baseHosts + UpdateHosts.entries.joined(separator: "\n") + "\n")
+        .write(to: hosts, atomically: true, encoding: .utf8)
+}
+try writeLegacySnapshot()
+let afterReboot = try ControlSnapshot(preferences: readTestPreferences(), account: legacyAccount)
+precondition(afterReboot.switchState == .updatesOff && afterReboot.restrictionsSet)
+precondition(afterReboot.controlledItems.count == 6 && afterReboot.controlledItems.allSatisfy(\.isDisabled))
+precondition(afterReboot.serviceItems.map(\.statusText) == ["运行中", "运行中"])
+precondition(!afterReboot.preferences.needsAuthorization(restoring: false))
+let oldRestore = try afterReboot.preferences.commands(restoring: true)
+precondition(!oldRestore.contains("launchctl"))
+try FileManager.default.removeItem(at: loadedFlag)
+let idle = try ControlSnapshot(preferences: readTestPreferences(), account: legacyAccount)
+precondition(idle.switchState == .updatesOff && idle.hasSameControls(as: afterReboot))
+try "".write(to: loadedFlag, atomically: true, encoding: .utf8)
+let reopened = try execute(afterReboot.preferences, restoring: true)
+precondition(reopened.current["AutomaticDownload"] == .off && reopened.current["AutomaticallyInstallMacOSUpdates"] == .off)
+precondition(!reopened.hasBackup && reopened.hosts.installed.isEmpty && reopened.service == runningService)
+print("通过 6.4 重启回归测试，两项服务运行时仍可直接恢复原设置")
+
 // 已停用的服务不应在恢复时被打开。
 try "".write(to: disabledFlag, atomically: true, encoding: .utf8)
 try FileManager.default.removeItem(at: loadedFlag)
@@ -162,14 +199,21 @@ let originalDisabled = try execute(disabledAgain, restoring: true)
 precondition(originalDisabled == alreadyDisabled)
 try FileManager.default.removeItem(at: disabledFlag)
 
-// SIP 拒绝立即加载时，恢复设置但不误报手动检查可用。
+// 6.4 仍有启动限制时恢复服务，模拟 SIP 拒绝立即加载。
 let protectedFlag = directory.appendingPathComponent("protected")
 try "".write(to: protectedFlag, atomically: true, encoding: .utf8)
-let pending = try execute(readTestPreferences(), restoring: false)
+try writeLegacySnapshot()
+try "".write(to: disabledFlag, atomically: true, encoding: .utf8)
+let pending = try readTestPreferences()
 let afterEnable = try execute(pending, restoring: true)
 let needsRestart = ControlSnapshot(preferences: afterEnable, account: unrestrictedAccount)
-precondition(needsRestart.servicePending && needsRestart.unrestrictedTitle == "更新服务尚未加载")
+precondition(!afterEnable.service.disabled && needsRestart.unrestrictedTitle == "更新服务尚未加载")
+precondition(!needsRestart.unrestrictedSubtitle.contains("重启"))
 try FileManager.default.removeItem(at: protectedFlag)
+try writeLegacySnapshot()
+try "".write(to: disabledFlag, atomically: true, encoding: .utf8)
+let restoredService = try execute(readTestPreferences(), restoring: true)
+precondition(!restoredService.service.disabled && restoredService.service.loaded)
 
 // 6.3 备份没有服务项。
 let legacy = blockedSettings.mapValues { _ in "absent" }
@@ -212,6 +256,24 @@ precondition(isLaunchAgentDisabled(disabledLaunchctlOutput))
 precondition(isLaunchAgentDisabled(legacyTrueLaunchctlOutput))
 precondition(!isLaunchAgentDisabled(enabledLaunchctlOutput))
 precondition(!isLaunchAgentDisabled("disabled services = {\n}"))
+let printedState = """
+system/com.apple.softwareupdated = {
+    state = not running
+    nested = {
+        state = active
+    }
+}
+"""
+let stopped = try UpdateService.serviceState(printedState, label: updateServiceLabel)
+precondition(UpdateService(disabled: false, state: stopped).status == "已加载")
+precondition(UpdateService(disabled: true, state: "running").status == "运行中")
+precondition(UpdateService(disabled: true, state: nil).status == "已停用")
+do {
+    _ = try AccountSettings.parseBackup(["notification": false])
+    fatalError("接受了不完整的账户快照")
+} catch is PreferenceError {
+    print("已拒绝不完整的账户快照")
+}
 
 // 原本不存在 DisabledSystemSettings 键：禁用后新增，恢复后返回 nil 删除该键
 let addedFromNil = resolvedDisabledPanes(current: nil, disableUpdatePane: true, originalWasEmptyList: false)

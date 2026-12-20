@@ -118,7 +118,7 @@ struct SwitchConsoleView: View {
             return applyingOperation == .disablingUpdates ? "正在限制系统更新" : "正在恢复原有设置"
         }
         switch switchState {
-        case .updatesOff: return snapshot?.restrictedTitle ?? "无法读取偏好"
+        case .updatesOff: return "自动下载和安装已关闭"
         case .updatesOn: return snapshot?.unrestrictedTitle ?? "无法读取偏好"
         case .partial: return "部分设置未同步"
         case .unavailable: return "无法读取偏好"
@@ -142,7 +142,6 @@ struct SwitchConsoleView: View {
     }
 
     private var subtitleColor: Color {
-        if snapshot?.servicePending == true && !isBusy { return cautionAmber }
         if let feedback, !isBusy {
             return feedback.isWarning ? cautionAmber : safeEmerald
         }
@@ -370,19 +369,8 @@ struct SwitchConsoleView: View {
     private var specificationSection: some View {
         VStack(spacing: 10) {
             if let snapshot {
-                specificationGroup(
-                    title: "系统设置",
-                    badge: "\(snapshot.systemDisabledCount)/\(snapshot.systemItems.count)",
-                    isAllClosed: snapshot.systemDisabledCount == snapshot.systemItems.count,
-                    items: snapshot.systemItems
-                )
-
-                specificationGroup(
-                    title: "当前账户",
-                    badge: "\(snapshot.accountDisabledCount)/2",
-                    isAllClosed: snapshot.accountDisabledCount == 2,
-                    items: snapshot.accountItems
-                )
+                specificationGroup(title: "更新设置", items: snapshot.controlledItems, readOnly: false)
+                specificationGroup(title: "系统服务", items: snapshot.serviceItems, readOnly: true)
             } else {
                 VStack(spacing: 8) {
                     Text("未能读取系统或账户偏好文件")
@@ -405,9 +393,8 @@ struct SwitchConsoleView: View {
 
     private func specificationGroup(
         title: String,
-        badge: String,
-        isAllClosed: Bool,
-        items: [ProtectionItem]
+        items: [ProtectionItem],
+        readOnly: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
@@ -415,11 +402,16 @@ struct SwitchConsoleView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(tertiaryInk)
                 Spacer()
-                if snapshot?.hasBackup == true {
-                    Text(badge)
+                if readOnly {
+                    Text("由 macOS 管理")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(secondaryInk)
+                } else if snapshot?.hasBackup == true {
+                    let count = items.filter(\.isDisabled).count
+                    Text("\(count)/\(items.count)")
                         .font(.system(size: 10.5, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(isAllClosed ? safeEmerald.opacity(0.92) : tertiaryInk)
+                        .foregroundStyle(count == items.count ? safeEmerald.opacity(0.92) : tertiaryInk)
                 }
             }
             .padding(.horizontal, 6)
@@ -428,7 +420,7 @@ struct SwitchConsoleView: View {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     SpecificationRow(
                         item: item,
-                        isPartialState: switchState == .partial || (item.id == updateServiceLabel && snapshot?.servicePending == true),
+                        isPartialState: !readOnly && switchState == .partial,
                         primaryInk: primaryInk,
                         secondaryInk: secondaryInk,
                         closedAccent: safeEmerald,
@@ -504,11 +496,11 @@ struct SwitchConsoleView: View {
                 .foregroundStyle(primaryInk)
 
             VStack(alignment: .leading, spacing: 6) {
-                scopeNote("限制自动更新、入口和提醒，停用主更新服务。服务仍加载时，请重启 Mac 后在此复查。")
-                scopeNote("只在 hosts 中追加更新域名。代理下载、离线安装和恢复模式仍可能可用。")
+                scopeNote("开关控制上方六项设置。下方两项服务由 macOS 管理，仅显示当前状态。")
+                scopeNote("关闭后，系统仍可能检查更新。hosts 规则只限制直连，代理、直链和离线安装仍可能可用。")
                 scopeNote("可能影响安全补丁和命令行工具。恢复时移除本工具的规则，还原原有偏好。")
                 scopeNote("不读写小火箭配置，不修改代理、VPN 或 DNS 服务器。不驻留、不自启、无定时任务。")
-                scopeNote("若服务仍处于加载状态，终端可能继续更新。已安排的安装不会被取消。离开软件更新页后红点才可能刷新。")
+                scopeNote("已安排的安装不会被取消。离开软件更新页后红点才可能刷新。")
             }
         }
         .padding(14)
@@ -569,7 +561,7 @@ struct SwitchConsoleView: View {
                     preferences: UpdatePreferences(),
                     account: AccountSettings()
                 )
-                guard live == before else {
+                guard live.hasSameControls(as: before) else {
                     await MainActor.run {
                         snapshot = live
                         phase = .idle
@@ -578,15 +570,15 @@ struct SwitchConsoleView: View {
                     return
                 }
 
-                if before.preferences.needsAuthorization(restoring: restoring) {
-                    let shellCommands = try before.preferences.commands(restoring: restoring)
+                if live.preferences.needsAuthorization(restoring: restoring) {
+                    let shellCommands = try live.preferences.commands(restoring: restoring)
                     try executePrivilegedCommands(shellCommands)
 
                     let verifiedPreferences = try UpdatePreferences()
-                    try before.preferences.verifyChange(verifiedPreferences, restoring: restoring)
+                    try live.preferences.verifyChange(verifiedPreferences, restoring: restoring)
                 }
 
-                try before.account.apply(restoring: restoring)
+                try live.account.apply(restoring: restoring)
                 let finalSnapshot = try ControlSnapshot(
                     preferences: UpdatePreferences(),
                     account: AccountSettings()
@@ -605,7 +597,7 @@ struct SwitchConsoleView: View {
                 await MainActor.run {
                     snapshot = finalSnapshot
                     phase = .idle
-                    feedback = restoring && !finalSnapshot.servicePending ? FeedbackNote(text: "已还原原有设置", isWarning: false) : nil
+                    feedback = restoring && finalSnapshot.preferences.service.loaded ? FeedbackNote(text: "已还原原有设置", isWarning: false) : nil
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -668,7 +660,7 @@ private struct HardwareMasterSwitch: View {
     private var accessibilityLabelText: String {
         switch state {
         case .updatesOff: return "恢复原设置，保留原有的自动更新偏好"
-        case .updatesOn: return "限制系统更新和提醒"
+        case .updatesOn: return "限制自动更新、提醒和更新域名直连"
         case .partial: return "补全系统更新限制"
         case .unavailable: return "重新读取设置"
         }

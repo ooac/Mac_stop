@@ -5,15 +5,19 @@ struct ControlSnapshot: Equatable, Sendable {
     let account: AccountSettings
 
     var hasBackup: Bool { preferences.hasBackup || account.hasBackup }
-    var restrictionsSet: Bool { preferences.isBlocked && account.blocked }
-    var servicePending: Bool { preferences.service.disabled == preferences.service.loaded }
-
-    var systemDisabledCount: Int {
-        systemItems.filter(\.isDisabled).count
+    var restrictionsSet: Bool {
+        preferences.isBlocked && account.paneDisabled &&
+        (!hasBackup || (preferences.managesHosts && account.hasBackup))
     }
 
-    var accountDisabledCount: Int {
-        (account.paneDisabled ? 1 : 0) + (account.notificationDisabled ? 1 : 0)
+    // 服务可能随时按需启动。仅设置或快照发生变化时才需要中断切换。
+    func hasSameControls(as other: ControlSnapshot) -> Bool {
+        preferences.current == other.preferences.current &&
+        preferences.original == other.preferences.original &&
+        preferences.originalServiceDisabled == other.preferences.originalServiceDisabled &&
+        preferences.managesHosts == other.preferences.managesHosts &&
+        preferences.hosts == other.preferences.hosts &&
+        account.panes == other.account.panes && account.original == other.account.original
     }
 
     // 恢复后自动下载和安装可能仍然关闭。没有快照时，这些是用户自己的偏好。
@@ -31,7 +35,7 @@ struct ControlSnapshot: Equatable, Sendable {
     var unrestrictedSubtitle: String {
         if account.paneDisabled { return "软件更新入口已由其他设置禁用" }
         if preferences.service.disabled { return "系统更新服务原本已设置停用" }
-        if !preferences.service.loaded { return "已允许启动，请重启 Mac 后复查" }
+        if !preferences.service.loaded { return "已允许启动，可在系统设置中检查更新" }
         if preferences.current["AutomaticDownload"] == .off &&
             preferences.current["AutomaticallyInstallMacOSUpdates"] == .off {
             return "自动下载与自动安装仍保持关闭"
@@ -39,27 +43,14 @@ struct ControlSnapshot: Equatable, Sendable {
         return "自动下载与安装沿用系统设置"
     }
 
-    var restrictedTitle: String {
-        preferences.service.loaded ? "更新服务尚未停用" : "系统更新服务已停用"
-    }
-
     var restrictedSubtitle: String {
         if !hasBackup { return "非本工具创建，暂无原始备份" }
-        if preferences.service.loaded { return "请重启 Mac 后复查，终端仍可能更新" }
-        return "已限制直连，代理仍可能下载更新包"
+        return "系统仍可检查更新，终端或直链可能绕过限制"
     }
 
-    var systemItems: [ProtectionItem] {
+    var controlledItems: [ProtectionItem] {
         let system = preferences.current
         return [
-            ProtectionItem(
-                id: updateServiceLabel,
-                icon: "service",
-                title: "系统更新服务",
-                statusText: preferences.service.status,
-                isDisabled: preferences.service.disabled && !preferences.service.loaded,
-                detailHint: "launchctl system/\(updateServiceLabel) · 停用设置与服务加载状态分别检查"
-            ),
             ProtectionItem(
                 id: "UpdateHosts",
                 icon: "network",
@@ -99,27 +90,35 @@ struct ControlSnapshot: Equatable, Sendable {
                 statusText: toggledText(system["DisableSoftwareUpdateNotifications"], onLabel: "已静默", offLabel: "允许通知"),
                 isDisabled: system["DisableSoftwareUpdateNotifications"] == .on,
                 detailHint: "/Library/Preferences/\(softwareUpdateDomain).plist · DisableSoftwareUpdateNotifications"
+            ),
+            ProtectionItem(
+                id: "DisabledSystemSettings",
+                icon: "settings-lock",
+                title: "软件更新入口（当前账户）",
+                statusText: account.paneDisabled ? "已禁用" : "可用",
+                isDisabled: account.paneDisabled,
+                detailHint: "com.apple.systempreferences · DisabledSystemSettings (\(softwareUpdatePaneIdentifier))"
             )
         ]
     }
 
-    var accountItems: [ProtectionItem] {
+    var serviceItems: [ProtectionItem] {
         [
             ProtectionItem(
-                id: "DisabledSystemSettings",
-                icon: "settings-lock",
-                title: "软件更新入口",
-                statusText: account.paneDisabled ? "已禁用" : "可用",
-                isDisabled: account.paneDisabled,
-                detailHint: "com.apple.systempreferences · DisabledSystemSettings (\(softwareUpdatePaneIdentifier))"
+                id: updateServiceLabel,
+                icon: "service",
+                title: "系统更新服务",
+                statusText: preferences.service.status,
+                isDisabled: preferences.service.disabled && !preferences.service.loaded,
+                detailHint: "由 macOS 管理。服务运行时，系统仍可检查更新。"
             ),
             ProtectionItem(
-                id: "SoftwareUpdateNotificationManager",
+                id: notificationAgentLabel,
                 icon: "process",
-                title: "更新通知启动项",
-                statusText: account.notificationDisabled ? "已停用" : "系统默认",
-                isDisabled: account.notificationDisabled,
-                detailHint: "launchctl gui/<uid>/\(notificationAgentLabel)"
+                title: "更新通知服务",
+                statusText: account.notification.status,
+                isDisabled: account.notification.disabled && !account.notification.loaded,
+                detailHint: "由 macOS 管理。通知服务可以在红点隐藏时运行。"
             )
         ]
     }

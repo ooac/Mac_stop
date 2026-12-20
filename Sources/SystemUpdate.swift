@@ -4,28 +4,40 @@ let updateServiceLabel = "com.apple.softwareupdated"
 
 struct UpdateService: Equatable, Sendable {
     let disabled: Bool
-    let loaded: Bool
+    let state: String?
 
-    static func read() throws -> UpdateService {
-        let overrides = try runLaunchctl("print-disabled", "system")
-        let registration = try runLaunchctl("print", "system/\(updateServiceLabel)", missingServiceIsEmpty: true)
-        return UpdateService(
-            disabled: isLaunchAgentDisabled(overrides, label: updateServiceLabel),
-            loaded: !registration.isEmpty
-        )
+    var loaded: Bool { state != nil }
+
+    static func read(domain: String, label: String) throws -> UpdateService {
+        let overrides = try runLaunchctl("print-disabled", domain)
+        let registration = try runLaunchctl("print", "\(domain)/\(label)", missingServiceIsEmpty: true)
+        return UpdateService(disabled: isLaunchAgentDisabled(overrides, label: label),
+                             state: try serviceState(registration, label: label))
+    }
+
+    static func serviceState(_ registration: String, label: String) throws -> String? {
+        if registration.isEmpty { return nil }
+        // 只读取服务本身的 state，忽略下层任务的 state 和 job state。
+        for line in registration.split(whereSeparator: \.isNewline) {
+            let field = line.trimmingCharacters(in: .whitespaces)
+            if field.hasPrefix("state = ") { return String(field.dropFirst("state = ".count)) }
+        }
+        throw PreferenceError("无法识别 \(label) 的运行状态，读到 \(registration.prefix(80))。")
     }
 
     var status: String {
-        if disabled { return loaded ? "尚未停用" : "已停用" }
-        return loaded ? "已启用" : "尚未加载"
+        if state == "running" { return "运行中" }
+        if loaded { return "已加载" }
+        return disabled ? "已停用" : "未加载"
     }
 
-    func commands(disable: Bool) -> [String] {
+    // 仅恢复 6.4 留下的启动设置，新限制不写入 launchd。
+    func restoreCommands(originallyDisabled: Bool) -> [String] {
         let target = "system/\(updateServiceLabel)"
         var lines: [String] = []
-        if disabled != disable {
-            lines.append("/bin/launchctl \(disable ? "disable" : "enable") \(target)")
-            let expected = disable ? "disabled" : "enabled"
+        if disabled != originallyDisabled {
+            lines.append("/bin/launchctl \(originallyDisabled ? "disable" : "enable") \(target)")
+            let expected = originallyDisabled ? "disabled" : "enabled"
             lines.append("""
             overrides=$(/bin/launchctl print-disabled system)
             state=$(/usr/bin/printf '%s\\n' "$overrides" | /usr/bin/awk '$1 == "\\"\(updateServiceLabel)\\"" { print $3 }')
@@ -33,7 +45,7 @@ struct UpdateService: Equatable, Sendable {
             """)
         }
         // SIP 不允许立即卸载正在运行的系统服务。恢复时仅在尚未加载时请求重新注册。
-        if !disable && !loaded {
+        if !originallyDisabled && !loaded {
             lines.append("""
             /bin/launchctl print \(target) >/dev/null 2>&1 || {
               rc=$?
